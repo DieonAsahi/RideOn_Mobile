@@ -1,4 +1,5 @@
 import 'dart:ui';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -110,6 +111,18 @@ class PetabengkelView extends GetView<PetabengkelController> {
                   urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                   userAgentPackageName: 'com.bs.rideon',
                 ),
+                Obx(
+                  () => PolylineLayer(
+                    polylines: <Polyline<Object>>[
+                      if (controller.routePoints.isNotEmpty)
+                        Polyline<Object>(
+                          points: controller.routePoints.toList(),
+                          color: const Color(0xFF2563EB),
+                          strokeWidth: 5.0,
+                        ),
+                    ],
+                  ),
+                ),
                 MarkerLayer(markers: controller.markers.toList()),
                 MarkerLayer(
                   markers: [
@@ -117,10 +130,24 @@ class PetabengkelView extends GetView<PetabengkelController> {
                       point: userLocation,
                       width: 30,
                       height: 30,
-                      child: Image.asset(
-                        "assets/icon/lokasi_saya.png",
-                        width: 30,
-                        height: 30,
+                      child: Obx(
+                        () => controller.isNavigating.value
+                            ? Transform.rotate(
+                                angle:
+                                    controller.currentHeading.value *
+                                    math.pi /
+                                    180,
+                                child: const Icon(
+                                  Icons.navigation,
+                                  color: Color(0xFF2563EB),
+                                  size: 30,
+                                ),
+                              )
+                            : Image.asset(
+                                "assets/icon/lokasi_saya.png",
+                                width: 30,
+                                height: 30,
+                              ),
                       ),
                     ),
                   ],
@@ -508,6 +535,142 @@ class PetabengkelView extends GetView<PetabengkelController> {
             }
             return const SizedBox.shrink();
           }),
+          Obx(() {
+            if (!controller.isNavigating.value) {
+              return const SizedBox.shrink();
+            }
+            return Positioned(
+              top: MediaQuery.of(context).padding.top + 88,
+              left: 16,
+              right: 16,
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 16,
+                ),
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [Color(0xFF0F172A), Color(0xFF1E40AF)],
+                  ),
+                  borderRadius: BorderRadius.circular(18),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Colors.black26,
+                      blurRadius: 12,
+                      offset: Offset(0, 5),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.turn_right, color: Colors.white, size: 32),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            controller.nextStepDistance.value,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            controller.nextInstruction.value,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+          Obx(() {
+            if (!controller.isNavigating.value) {
+              return const SizedBox.shrink();
+            }
+            final distanceMeters = controller.remainingDistanceMeters.value;
+            final distanceText = distanceMeters >= 1000
+                ? '${(distanceMeters / 1000).toStringAsFixed(1)} km'
+                : '${distanceMeters.round()} m';
+            return Positioned(
+              left: 16,
+              right: 16,
+              bottom: MediaQuery.of(context).padding.bottom + 16,
+              child: Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0F172A),
+                  borderRadius: BorderRadius.circular(18),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Colors.black26,
+                      blurRadius: 12,
+                      offset: Offset(0, 5),
+                    ),
+                  ],
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${controller.currentSpeedKmh.value.toStringAsFixed(0)} km/jam',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            '$distanceText · ${controller.remainingDurationMinutes.value} menit tersisa',
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    ElevatedButton(
+                      onPressed: controller.stopNavigation,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.red.shade700,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 12,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: const Text(
+                        'Akhiri',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
         ],
       ),
     );
@@ -752,6 +915,48 @@ class PetabengkelView extends GetView<PetabengkelController> {
                           ],
                         ),
                       ],
+                    ),
+                    const SizedBox(height: 16),
+                    Obx(
+                      () => Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: controller.isLoadingRoute.value
+                                  ? null
+                                  : () => controller.fetchRouteToWorkshop(
+                                      workshop,
+                                    ),
+                              icon: controller.isLoadingRoute.value
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.route),
+                              label: const Text('Petunjuk Jalan'),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed:
+                                  controller.routePoints.isEmpty ||
+                                      controller.isNavigating.value
+                                  ? null
+                                  : controller.startLiveNavigation,
+                              icon: const Icon(Icons.navigation),
+                              label: const Text('Mulai Navigasi'),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: AppColors.primaryBlue,
+                                foregroundColor: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
 
                     // FOTO BENGKEL (Tampil jika fase >= 50%)

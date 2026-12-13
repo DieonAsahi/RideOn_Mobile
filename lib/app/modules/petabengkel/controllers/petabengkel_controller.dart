@@ -9,6 +9,16 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import '../../../services/location_service.dart';
 import '../../../services/connectivity_service.dart';
 
+class _RouteStep {
+  final double endDistanceMeters;
+  final String instruction;
+
+  const _RouteStep({
+    required this.endDistanceMeters,
+    required this.instruction,
+  });
+}
+
 class WorkshopModel {
   final int? id;
   final String title;
@@ -75,6 +85,15 @@ class PetabengkelController extends GetxController
 
   final markers = <Marker>[].obs;
   final userLocation = Rxn<LatLng>();
+  final RxList<LatLng> routePoints = <LatLng>[].obs;
+  final RxBool isLoadingRoute = false.obs;
+  final RxBool isNavigating = false.obs;
+  final RxDouble remainingDistanceMeters = 0.0.obs;
+  final RxInt remainingDurationMinutes = 0.obs;
+  final RxDouble currentSpeedKmh = 0.0.obs;
+  final RxDouble currentHeading = 0.0.obs;
+  final RxString nextInstruction = ''.obs;
+  final RxString nextStepDistance = ''.obs;
 
   // State Baru untuk UI
   final showBottomSheet = false.obs;
@@ -104,6 +123,16 @@ class PetabengkelController extends GetxController
   var isGpsDismissed = false.obs;
 
   StreamSubscription<ServiceStatus>? _serviceStatusSubscription;
+  StreamSubscription<Position>? _navStreamSub;
+  CancelToken? _routeRequestToken;
+  WorkshopModel? _routeDestination;
+  final List<double> _routeCumulativeDistances = [];
+  final List<_RouteStep> _routeSteps = [];
+  double _routeDistanceMeters = 0;
+  double _routeDurationSeconds = 0;
+  double _navigationProgressMeters = 0;
+  bool _isStartingNavigation = false;
+  bool _isControllerClosing = false;
 
   List<WorkshopModel> get otherWorkshops {
     if (selectedWorkshop.value == null) return [];
@@ -131,8 +160,16 @@ class PetabengkelController extends GetxController
 
   @override
   void onClose() {
+    _isControllerClosing = true;
     WidgetsBinding.instance.removeObserver(this);
     _serviceStatusSubscription?.cancel();
+    _routeRequestToken?.cancel('Peta bengkel ditutup.');
+    _routeRequestToken = null;
+    unawaited(_navStreamSub?.cancel());
+    _navStreamSub = null;
+    isNavigating.value = false;
+    isLoadingRoute.value = false;
+    routePoints.clear();
     _searchDebounce?.cancel();
     _animController?.dispose();
     searchController.dispose();
@@ -285,7 +322,9 @@ class PetabengkelController extends GetxController
 
       isLoading.value = true;
       Position position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+        ),
       );
       userLocation.value = LatLng(position.latitude, position.longitude);
       _centerMapOnUserIfNeeded();
@@ -518,6 +557,13 @@ class PetabengkelController extends GetxController
   }
 
   Future<void> getWorkshopDetail(int id) async {
+    if (_routeDestination?.id != id) {
+      if (isNavigating.value) {
+        await stopNavigation();
+      }
+      _clearRoute();
+    }
+
     isLoadingSheet.value = true;
     showBottomSheet.value = true;
     try {
@@ -546,6 +592,390 @@ class PetabengkelController extends GetxController
     } finally {
       isLoadingSheet.value = false;
     }
+  }
+
+  Future<void> fetchRouteToWorkshop(WorkshopModel workshop) async {
+    if (_isControllerClosing || isLoadingRoute.value) return;
+
+    final destination = LatLng(workshop.latitude, workshop.longitude);
+    if (!_isValidCoordinate(destination) ||
+        (destination.latitude == 0 && destination.longitude == 0)) {
+      Get.snackbar(
+        'Koordinat bengkel tidak valid',
+        'Rute tidak dapat dibuat karena lokasi bengkel belum tersedia.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return;
+    }
+
+    final origin = userLocation.value;
+    if (origin == null || !_isValidCoordinate(origin)) {
+      Get.snackbar(
+        'Lokasi belum tersedia',
+        'Pastikan izin lokasi dan GPS aktif, lalu coba lagi.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return;
+    }
+
+    if (isNavigating.value) {
+      await stopNavigation();
+    }
+    if (_isControllerClosing) return;
+
+    isLoadingRoute.value = true;
+    _clearRoute();
+    final requestToken = CancelToken();
+    _routeRequestToken = requestToken;
+    try {
+      final response = await dio.get(
+        'https://router.project-osrm.org/route/v1/driving/'
+        '${origin.longitude},${origin.latitude};'
+        '${destination.longitude},${destination.latitude}',
+        queryParameters: {
+          'overview': 'full',
+          'geometries': 'geojson',
+          'steps': 'true',
+        },
+        options: Options(
+          connectTimeout: const Duration(seconds: 10),
+          receiveTimeout: const Duration(seconds: 20),
+        ),
+        cancelToken: requestToken,
+      );
+      if (_isControllerClosing) return;
+
+      final body = response.data;
+      final routes = body is Map ? body['routes'] : null;
+      if (body is! Map ||
+          body['code'] != 'Ok' ||
+          routes is! List ||
+          routes.isEmpty ||
+          routes.first is! Map) {
+        throw const FormatException(
+          'OSRM tidak mengembalikan rute yang valid.',
+        );
+      }
+
+      final route = Map<String, dynamic>.from(routes.first as Map);
+      final geometry = route['geometry'];
+      final coordinates = geometry is Map ? geometry['coordinates'] : null;
+      if (coordinates is! List) {
+        throw const FormatException('Geometri rute OSRM tidak valid.');
+      }
+
+      final points = <LatLng>[];
+      for (final coordinate in coordinates) {
+        if (coordinate is! List ||
+            coordinate.length < 2 ||
+            coordinate[0] is! num ||
+            coordinate[1] is! num) {
+          continue;
+        }
+        final point = LatLng(
+          (coordinate[1] as num).toDouble(),
+          (coordinate[0] as num).toDouble(),
+        );
+        if (_isValidCoordinate(point)) points.add(point);
+      }
+      if (points.length < 2) {
+        throw const FormatException(
+          'Rute OSRM tidak memiliki titik yang cukup.',
+        );
+      }
+
+      final distance = route['distance'];
+      final duration = route['duration'];
+      if (distance is! num || duration is! num) {
+        throw const FormatException('Jarak atau durasi rute OSRM tidak valid.');
+      }
+
+      _routeDistanceMeters = distance.toDouble();
+      _routeDurationSeconds = duration.toDouble();
+      _navigationProgressMeters = 0;
+      _routeCumulativeDistances
+        ..clear()
+        ..add(0);
+      for (var index = 1; index < points.length; index++) {
+        _routeCumulativeDistances.add(
+          _routeCumulativeDistances[index - 1] +
+              const Distance().as(
+                LengthUnit.Meter,
+                points[index - 1],
+                points[index],
+              ),
+        );
+      }
+
+      final legs = route['legs'];
+      final steps = legs is List && legs.isNotEmpty && legs.first is Map
+          ? (legs.first as Map)['steps']
+          : null;
+      if (steps is List) {
+        var stepEndDistance = 0.0;
+        for (final rawStep in steps) {
+          if (rawStep is! Map) continue;
+          final step = Map<String, dynamic>.from(rawStep);
+          final stepDistance = step['distance'];
+          if (stepDistance is! num) continue;
+          stepEndDistance += stepDistance.toDouble();
+          _routeSteps.add(
+            _RouteStep(
+              endDistanceMeters: stepEndDistance,
+              instruction: _instructionForStep(step),
+            ),
+          );
+        }
+      }
+
+      routePoints.assignAll(points);
+      _routeDestination = workshop;
+      remainingDistanceMeters.value = _routeDistanceMeters;
+      remainingDurationMinutes.value = (_routeDurationSeconds / 60).ceil();
+      _updateNextInstruction(0);
+      if (_isMapReady) {
+        mapController.fitCamera(
+          CameraFit.coordinates(
+            coordinates: points,
+            padding: const EdgeInsets.all(48),
+          ),
+        );
+      }
+    } catch (error) {
+      if (!_isControllerClosing &&
+          !(error is DioException && CancelToken.isCancel(error)) &&
+          !ConnectivityService.handleNetworkError(error)) {
+        Get.snackbar(
+          'Rute tidak dapat dimuat',
+          'Gagal mengambil rute dari OSRM. Silakan coba lagi.',
+          snackPosition: SnackPosition.BOTTOM,
+        );
+      }
+    } finally {
+      if (identical(_routeRequestToken, requestToken)) {
+        _routeRequestToken = null;
+      }
+      isLoadingRoute.value = false;
+    }
+  }
+
+  Future<void> startLiveNavigation() async {
+    if (_isControllerClosing || isNavigating.value || _isStartingNavigation) {
+      return;
+    }
+
+    if (routePoints.isEmpty || _routeDestination == null) {
+      Get.snackbar(
+        'Rute belum tersedia',
+        'Pilih Petunjuk Jalan sebelum memulai navigasi.',
+        snackPosition: SnackPosition.BOTTOM,
+      );
+      return;
+    }
+
+    _isStartingNavigation = true;
+    try {
+      final permission = await Geolocator.checkPermission();
+      if (_isControllerClosing) return;
+      if (permission != LocationPermission.always &&
+          permission != LocationPermission.whileInUse) {
+        Get.snackbar(
+          'Izin lokasi diperlukan',
+          'Izinkan akses lokasi untuk memulai navigasi.',
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
+      final isLocationServiceEnabled =
+          await Geolocator.isLocationServiceEnabled();
+      if (_isControllerClosing) return;
+      if (!isLocationServiceEnabled) {
+        Get.snackbar(
+          'GPS tidak aktif',
+          'Aktifkan layanan lokasi untuk memulai navigasi.',
+          snackPosition: SnackPosition.BOTTOM,
+        );
+        return;
+      }
+
+      await stopNavigation();
+      if (_isControllerClosing) return;
+
+      isNavigating.value = true;
+      _navStreamSub =
+          Geolocator.getPositionStream(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.bestForNavigation,
+              distanceFilter: 5,
+            ),
+          ).listen(
+            (position) {
+              if (_isControllerClosing || !isNavigating.value) return;
+              _handleNavigationPosition(position);
+            },
+            onError: (Object _) {
+              if (_isControllerClosing) return;
+              unawaited(stopNavigation());
+              Get.snackbar(
+                'Pembaruan lokasi gagal',
+                'Navigasi live dihentikan karena lokasi tidak dapat diperbarui.',
+                snackPosition: SnackPosition.BOTTOM,
+              );
+            },
+            onDone: () {
+              isNavigating.value = false;
+              _navStreamSub = null;
+            },
+          );
+    } finally {
+      _isStartingNavigation = false;
+    }
+  }
+
+  Future<void> stopNavigation() async {
+    if (_isControllerClosing) {
+      unawaited(_navStreamSub?.cancel());
+      _navStreamSub = null;
+      isNavigating.value = false;
+      return;
+    }
+    await _navStreamSub?.cancel();
+    _navStreamSub = null;
+    isNavigating.value = false;
+  }
+
+  void _handleNavigationPosition(Position position) {
+    if (_isControllerClosing || !isNavigating.value || routePoints.isEmpty) {
+      return;
+    }
+
+    final location = LatLng(position.latitude, position.longitude);
+    if (!_isValidCoordinate(location)) return;
+
+    userLocation.value = location;
+    currentHeading.value = position.heading;
+    currentSpeedKmh.value = (position.speed * 3.6).clamp(0, 150).toDouble();
+
+    var closestPointIndex = 0;
+    var closestDistanceMeters = double.infinity;
+    for (var index = 0; index < routePoints.length; index++) {
+      final distanceMeters = const Distance().as(
+        LengthUnit.Meter,
+        location,
+        routePoints[index],
+      );
+      if (distanceMeters < closestDistanceMeters) {
+        closestDistanceMeters = distanceMeters;
+        closestPointIndex = index;
+      }
+    }
+
+    if (_routeCumulativeDistances.isNotEmpty) {
+      final routeProgress = _routeCumulativeDistances[closestPointIndex];
+      if (routeProgress > _navigationProgressMeters) {
+        _navigationProgressMeters = routeProgress;
+      }
+      if (_navigationProgressMeters > _routeDistanceMeters) {
+        _navigationProgressMeters = _routeDistanceMeters;
+      }
+      remainingDistanceMeters.value =
+          (_routeDistanceMeters - _navigationProgressMeters)
+              .clamp(0, _routeDistanceMeters)
+              .toDouble();
+      final remainingSeconds = _routeDistanceMeters == 0
+          ? 0.0
+          : _routeDurationSeconds *
+                (remainingDistanceMeters.value / _routeDistanceMeters);
+      remainingDurationMinutes.value = (remainingSeconds / 60).ceil();
+      _updateNextInstruction(_navigationProgressMeters);
+    }
+
+    if (_isMapReady) {
+      mapController.move(location, mapController.camera.zoom);
+    }
+  }
+
+  void _updateNextInstruction(double progressMeters) {
+    if (_routeSteps.isEmpty) {
+      nextInstruction.value = 'Ikuti rute';
+      final distanceMeters = (_routeDistanceMeters - progressMeters).clamp(
+        0,
+        double.infinity,
+      );
+      nextStepDistance.value = distanceMeters >= 1000
+          ? '${(distanceMeters / 1000).toStringAsFixed(1)} km'
+          : '${distanceMeters.round()} m';
+      return;
+    }
+
+    final nextStep = _routeSteps.cast<_RouteStep?>().firstWhere(
+      (step) => step!.endDistanceMeters > progressMeters,
+      orElse: () => null,
+    );
+    if (nextStep == null) {
+      nextInstruction.value = 'Anda telah tiba di tujuan';
+      nextStepDistance.value = '0 m';
+      return;
+    }
+
+    nextInstruction.value = nextStep.instruction;
+    final distanceMeters = (nextStep.endDistanceMeters - progressMeters).clamp(
+      0,
+      double.infinity,
+    );
+    nextStepDistance.value = distanceMeters >= 1000
+        ? '${(distanceMeters / 1000).toStringAsFixed(1)} km'
+        : '${distanceMeters.round()} m';
+  }
+
+  String _instructionForStep(Map<String, dynamic> step) {
+    final maneuver = step['maneuver'];
+    final maneuverType = maneuver is Map ? maneuver['type']?.toString() : null;
+    final modifier = maneuver is Map ? maneuver['modifier']?.toString() : null;
+    final roadName = step['name']?.toString().trim() ?? '';
+
+    final instruction = switch (maneuverType) {
+      'depart' => 'Mulai perjalanan',
+      'arrive' => 'Anda telah tiba di tujuan',
+      'turn' => switch (modifier) {
+        'left' || 'slight left' || 'sharp left' => 'Belok kiri',
+        'right' || 'slight right' || 'sharp right' => 'Belok kanan',
+        'uturn' => 'Putar balik',
+        _ => 'Lanjutkan perjalanan',
+      },
+      'roundabout' || 'rotary' => 'Masuk bundaran',
+      'merge' => 'Bergabung ke jalan',
+      'fork' => switch (modifier) {
+        'left' || 'slight left' || 'sharp left' => 'Ambil cabang kiri',
+        'right' || 'slight right' || 'sharp right' => 'Ambil cabang kanan',
+        _ => 'Ikuti cabang jalan',
+      },
+      _ => 'Lanjutkan perjalanan',
+    };
+
+    return roadName.isEmpty ? instruction : '$instruction ke $roadName';
+  }
+
+  bool _isValidCoordinate(LatLng coordinate) =>
+      coordinate.latitude.isFinite &&
+      coordinate.longitude.isFinite &&
+      coordinate.latitude >= -90 &&
+      coordinate.latitude <= 90 &&
+      coordinate.longitude >= -180 &&
+      coordinate.longitude <= 180;
+
+  void _clearRoute() {
+    routePoints.clear();
+    _routeDestination = null;
+    _routeSteps.clear();
+    _routeCumulativeDistances.clear();
+    _routeDistanceMeters = 0;
+    _routeDurationSeconds = 0;
+    _navigationProgressMeters = 0;
+    remainingDistanceMeters.value = 0;
+    remainingDurationMinutes.value = 0;
+    nextInstruction.value = '';
+    nextStepDistance.value = '';
   }
 
   void _updateMarkers() {
